@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { memo } from 'react';
-import { Pressable, StyleSheet, Text, Vibration, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Song } from '@/types/song';
 import { COLORS } from '@/utils/colors';
@@ -23,8 +23,6 @@ export const SongListItem = memo(function SongListItem({
   onLikePress,
 }: SongListItemProps) {
   const handleLongPress = () => {
-    // Keep a tiny vibration fallback so feedback works even when haptics is unavailable.
-    Vibration.vibrate(10);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     onLongPress?.();
   };
@@ -45,7 +43,7 @@ export const SongListItem = memo(function SongListItem({
         </Text>
       </View>
 
-      <Text style={styles.duration}>{formatDuration(song.duration)}</Text>
+      {song.duration ? <Text style={styles.duration}>{formatDuration(song.duration)}</Text> : null}
 
       {onLikePress ? (
         <Pressable

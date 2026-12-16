@@ -16,68 +16,72 @@ type ReadDirEntry = {
 
 let cachedRNFSModule: ReactNativeFsModule | null | undefined;
 let songCache: Song[] | null = null;
-let isExtractingMetadata = false;
+let scanInFlight: Promise<Song[]> | null = null;
+/** Bumped on every scan so a stale metadata pass stops instead of writing into the new list. */
+let scanGeneration = 0;
+/** Songs whose tags were already read (keyed by id), kept across rescans. */
+const metadataById = new Map<string, Partial<Song>>();
 
 // --- Subscriptions ---
 const libraryListeners = new Set<(songs: Song[]) => void>();
 
 export function subscribeToLibraryUpdates(fn: (songs: Song[]) => void): () => void {
   libraryListeners.add(fn);
-  return () => libraryListeners.delete(fn);
+  return () => {
+    libraryListeners.delete(fn);
+  };
 }
 
-function notifyLibraryListeners() {
-  if (songCache) {
-    libraryListeners.forEach((fn) => fn(songCache!));
-  }
+function publish(songs: Song[]) {
+  songCache = sortSongsByTitle(songs);
+  const snapshot = songCache;
+  libraryListeners.forEach((fn) => fn(snapshot));
 }
 
-export async function extractMetadataForSongs() {
-  if (isExtractingMetadata || !songCache) return;
-  isExtractingMetadata = true;
-  
-  let hasChanges = false;
+function withKnownMetadata(song: Song): Song {
+  const known = metadataById.get(song.id);
+  return known ? { ...song, ...known } : song;
+}
+
+async function extractMetadataForSongs(generation: number) {
   const wantedTags = ['artist', 'album', 'albumArtist', 'name', 'year'] as const;
+  let pendingUpdates = 0;
 
-  for (let i = 0; i < songCache.length; i++) {
-    const song = songCache[i];
-    if (song.artist !== 'Unknown Artist' && song.album) continue;
+  const isStale = () => generation !== scanGeneration || !songCache;
 
+  for (const original of [...(songCache ?? [])]) {
+    if (isStale()) return;
+    if (metadataById.has(original.id)) continue;
+
+    let found: Partial<Song> = {};
     try {
       // Encode special characters (spaces, brackets, etc.) so metadata reads
       // don't fail on valid filesystem paths.
-      const uri = encodeURI(`file://${song.path}`);
-      const data = await getAudioMetadata(uri, wantedTags);
-      const meta = data.metadata;
-      
-      let updated = false;
+      const { metadata: meta } = await getAudioMetadata(encodeURI(`file://${original.path}`), wantedTags);
       const bestArtist = meta?.artist ?? meta?.albumArtist;
-      if (bestArtist && (song.artist === 'Unknown Artist' || !song.artist?.trim())) {
-        song.artist = bestArtist;
-        updated = true;
-      }
-      if (meta?.album) { song.album = meta.album; updated = true; }
-      if (meta?.name) { song.title = meta.name; updated = true; }
-      if (meta?.year) { song.year = String(meta.year); updated = true; }
-      
-      if (updated) {
-        hasChanges = true;
-        if (hasChanges && i % 5 === 0) {
-          songCache = [...songCache]; // trigger react state updates
-          notifyLibraryListeners();
-          hasChanges = false;
-        }
-      }
+      if (bestArtist?.trim()) found.artist = bestArtist.trim();
+      if (meta?.album?.trim()) found.album = meta.album.trim();
+      if (meta?.name?.trim()) found.title = meta.name.trim();
+      if (meta?.year) found.year = String(meta.year);
     } catch {
-      // ignore
+      found = {};
+    }
+
+    // Remember the result (even when empty) so the file isn't re-read on every scan.
+    metadataById.set(original.id, found);
+    if (Object.keys(found).length === 0 || isStale()) continue;
+
+    songCache = songCache!.map((song) => (song.id === original.id ? { ...song, ...found } : song));
+    pendingUpdates++;
+    if (pendingUpdates >= 10) {
+      publish(songCache);
+      pendingUpdates = 0;
     }
   }
 
-  if (hasChanges) {
-    songCache = [...songCache];
-    notifyLibraryListeners();
+  if (pendingUpdates > 0 && !isStale()) {
+    publish(songCache!);
   }
-  isExtractingMetadata = false;
 }
 
 function getRNFSModule(): ReactNativeFsModule | null {
@@ -154,7 +158,17 @@ export async function getLocalSongs(forceRefresh = false): Promise<Song[]> {
   if (songCache && !forceRefresh) {
     return songCache;
   }
+  if (scanInFlight) {
+    return scanInFlight;
+  }
 
+  scanInFlight = scanLibrary().finally(() => {
+    scanInFlight = null;
+  });
+  return scanInFlight;
+}
+
+async function scanLibrary(): Promise<Song[]> {
   const rnfs = getRNFSModule();
   if (!rnfs) {
     throw new Error(
@@ -162,17 +176,21 @@ export async function getLocalSongs(forceRefresh = false): Promise<Song[]> {
     );
   }
 
-  const scanRoots = Array.from(new Set([
-    `${rnfs.ExternalStorageDirectoryPath}/Music`,
-    `${rnfs.ExternalStorageDirectoryPath}/Download`,
-    rnfs.DownloadDirectoryPath,
-  ].filter(Boolean)));
+  const scanRoots = Array.from(
+    new Set(
+      [
+        rnfs.ExternalStorageDirectoryPath && `${rnfs.ExternalStorageDirectoryPath}/Music`,
+        rnfs.ExternalStorageDirectoryPath && `${rnfs.ExternalStorageDirectoryPath}/Download`,
+        rnfs.DownloadDirectoryPath,
+      ].filter((root): root is string => typeof root === 'string' && root.length > 0)
+    )
+  );
 
   const existingRoots: string[] = [];
   for (const rootPath of scanRoots) {
     try {
       const normalizedRoot = normalizePath(rootPath);
-      if (await rnfs.exists(normalizedRoot) && !existingRoots.includes(normalizedRoot)) {
+      if ((await rnfs.exists(normalizedRoot)) && !existingRoots.includes(normalizedRoot)) {
         existingRoots.push(normalizedRoot);
       }
     } catch {
@@ -181,26 +199,17 @@ export async function getLocalSongs(forceRefresh = false): Promise<Song[]> {
   }
 
   const discoveredFiles = new Set<string>();
-
   for (const rootPath of existingRoots) {
     await scanDirectory(rnfs, rootPath, 0, discoveredFiles);
   }
 
-  const seenIds = new Set<string>();
-  const uniqueSongs: Song[] = [];
-  
-  for (const file of discoveredFiles) {
-    const song = toSong(file);
-    if (!seenIds.has(song.id)) {
-      seenIds.add(song.id);
-      uniqueSongs.push(song);
-    }
-  }
+  const songs = Array.from(discoveredFiles, (file) => withKnownMetadata(toSong(file)));
 
-  songCache = sortSongsByTitle(uniqueSongs);
-  
-  // start background extraction without awaiting
-  extractMetadataForSongs();
-  
-  return songCache;
+  scanGeneration++;
+  publish(songs);
+
+  // Read tags in the background for files we haven't seen yet.
+  void extractMetadataForSongs(scanGeneration);
+
+  return songCache!;
 }

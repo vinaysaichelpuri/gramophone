@@ -1,323 +1,295 @@
-import { Song } from "@/types/song";
-import {
-  Audio,
-  AVPlaybackStatus,
-  InterruptionModeAndroid,
-  InterruptionModeIOS,
-} from "expo-av";
-import * as KeepAwake from 'expo-keep-awake';
+/**
+ * playerService.ts
+ * Thin wrapper around react-native-track-player.
+ *
+ * Playback runs inside a native foreground service with an Android media
+ * session. That gives us:
+ *  - auto-advance to the next song while the app is in the background
+ *  - a media notification / lock-screen player
+ *  - headset & Bluetooth media buttons
+ */
+import TrackPlayer, {
+  AppKilledPlaybackBehavior,
+  Capability,
+  RepeatMode as TPRepeatMode,
+  State,
+  Track,
+} from 'react-native-track-player';
 
-export interface PlaybackProgressSnapshot {
-  duration: number;
-  position: number;
+import { Song } from '@/types/song';
+import { isExpoGoRuntime } from '@/utils/runtime';
+
+export function arePlaybackModulesAvailable(): boolean {
+  return !isExpoGoRuntime();
 }
 
-export interface ActiveTrackSnapshot {
-  title?: string;
-  artist?: string;
-  artwork?: string;
-  duration?: number;
-}
+export type RepeatMode = 'off' | 'all' | 'one';
 
-export interface QueueSnapshot {
-  songs: Song[];
-  currentIndex: number;
-}
-
-export type RepeatMode = "off" | "all" | "one";
-
-let isPlayerSetup = false;
-let currentSound: Audio.Sound | null = null;
-let queue: Song[] = [];
-let originalQueue: Song[] = [];
-let currentIndex = -1;
-let playbackState = "none";
-let playbackProgress: PlaybackProgressSnapshot = { duration: 0, position: 0 };
-let activeTrack: ActiveTrackSnapshot | null = null;
-let currentSongId: string | null = null;
-let isLoadingTrack = false;
-let isHandlingFinish = false;
-
-let repeatMode: RepeatMode = "off";
+let setupPromise: Promise<void> | null = null;
+let repeatMode: RepeatMode = 'off';
 let isShuffleEnabled = false;
+/** The un-shuffled order of the current queue, used to restore order when shuffle is turned off. */
+let originalOrder: Song[] = [];
 
-async function syncKeepAwake(shouldStayAwake: boolean) {
-  try {
-    if (shouldStayAwake) {
-      await KeepAwake.activateKeepAwakeAsync();
-    } else {
-      await KeepAwake.deactivateKeepAwake();
-    }
-  } catch {
-    // Some runtimes/dev clients may reject keep-awake calls; ignore safely.
-  }
+// ─── UI subscriptions (repeat / shuffle / queue edits) ────────────────────────
+
+const listeners = new Set<() => void>();
+
+export function subscribePlayerState(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
 }
 
-function normalizeUri(path: string): string {
-  if (path.startsWith("file://") || path.startsWith("content://") || path.startsWith("http://") || path.startsWith("https://")) {
+function notify() {
+  listeners.forEach((fn) => fn());
+}
+
+// ─── Track <-> Song conversion ────────────────────────────────────────────────
+
+/** Build a URI the native player can open, escaping characters like `#`, `?`, `%` and spaces. */
+export function toPlayableUrl(path: string): string {
+  if (/^(content|https?):\/\//.test(path)) {
     return path;
   }
-  return `file://${path}`;
+  const rawPath = path.startsWith('file://') ? path.slice(7) : path;
+  return `file://${rawPath.split('/').map(encodeURIComponent).join('/')}`;
 }
 
-async function unloadCurrentSound() {
-  if (!currentSound) {
-    return;
-  }
-
-  const soundToUnload = currentSound;
-  currentSound = null; // Clear immediately to unblock subsequent loads
-  
-  try {
-    // Stop and clear listener before unloading
-    soundToUnload.setOnPlaybackStatusUpdate(null);
-    await soundToUnload.stopAsync().catch(() => {});
-    await soundToUnload.unloadAsync().catch(() => {});
-  } catch (e) {
-    console.warn("Failed to cleanly unload audio", e);
-  }
-}
-
-function updateActiveTrackFromQueue() {
-  if (currentIndex < 0 || currentIndex >= queue.length) {
-    activeTrack = null;
-    currentSongId = null;
-    return;
-  }
-
-  const song = queue[currentIndex];
-  activeTrack = {
+export function songToTrack(song: Song): Track {
+  return {
+    id: song.id,
+    url: toPlayableUrl(song.path),
+    path: song.path,
     title: song.title,
     artist: song.artist,
-    artwork: song.artwork,
+    album: song.album,
     duration: song.duration,
+    artwork: song.artwork,
   };
-  currentSongId = song.id;
 }
 
-async function loadTrackAtIndex(index: number, shouldPlay: boolean) {
-  if (queue.length === 0 || index < 0 || index >= queue.length) {
-    return;
-  }
-
-  if (isLoadingTrack) {
-    console.log("Track is already loading, skipping redundant load request");
-    return;
-  }
-  isLoadingTrack = true;
-
-  try {
-    // Unload immediately to stop any currently playing audio before
-    // async loading starts — this prevents the double-play bug.
-    await unloadCurrentSound();
-
-    currentIndex = index;
-    updateActiveTrackFromQueue();
-
-    const source = { uri: normalizeUri(queue[index].path) };
-    const initialStatus = {
-      shouldPlay,
-      progressUpdateIntervalMillis: 300,
-    };
-
-    const { sound, status } = await Audio.Sound.createAsync(
-      source,
-      initialStatus,
-      onPlaybackStatusUpdate,
-    );
-    currentSound = sound;
-    applyPlaybackStatus(status);
-    
-    if (shouldPlay) {
-      // Workaround for Expo AV occasionally failing to auto-play with initialStatus shouldPlay=true
-      // We also add a small safety check to ensure it's actually playing
-      const result = await sound.playAsync();
-      applyPlaybackStatus(result);
-    }
-  } catch (e: any) {
-    // If it's a focus error, try once more after a short delay
-    if (e?.message?.includes("AudioFocusNotAcquiredException")) {
-      console.log("Audio focus failed, retrying in 500ms...");
-      await new Promise(resolve => setTimeout(resolve, 500));
-      isLoadingTrack = false; // reset to allow retry
-      return loadTrackAtIndex(index, shouldPlay);
-    }
-    
-    console.error("Failed to load track:", e);
-    playbackState = "none";
-  } finally {
-    isLoadingTrack = false;
-  }
+export function trackToSong(track: Track): Song {
+  return {
+    id: String(track.id ?? track.url),
+    title: track.title ?? 'Unknown Title',
+    artist: track.artist ?? 'Unknown Artist',
+    album: track.album,
+    path: String(track.path ?? track.url),
+    duration: track.duration,
+    artwork: typeof track.artwork === 'string' ? track.artwork : undefined,
+  };
 }
 
-async function handleDidFinish() {
-  if (isHandlingFinish) return;
-  isHandlingFinish = true;
+/** Unbiased Fisher–Yates shuffle. */
+function shuffleArray<T>(items: T[]): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
 
-  try {
-    if (repeatMode === "one") {
-      if (currentSound) {
-        await currentSound.playFromPositionAsync(0);
-      } else {
-        await loadTrackAtIndex(currentIndex, true);
+// ─── Setup ────────────────────────────────────────────────────────────────────
+
+export function setupPlayer(): Promise<void> {
+  if (!setupPromise) {
+    setupPromise = (async () => {
+      try {
+        await TrackPlayer.setupPlayer({ autoHandleInterruptions: true });
+      } catch (error: any) {
+        // The service may already be running (e.g. the UI was reopened while
+        // music kept playing in the background). That's fine.
+        const message = String(error?.message ?? error);
+        if (!message.includes('already been initialized') && error?.code !== 'player_already_initialized') {
+          setupPromise = null;
+          throw error;
+        }
       }
-      return;
-    }
 
-    if (currentIndex + 1 < queue.length) {
-      await loadTrackAtIndex(currentIndex + 1, true);
-      return;
-    }
+      await TrackPlayer.updateOptions({
+        android: {
+          appKilledPlaybackBehavior: AppKilledPlaybackBehavior.ContinuePlayback,
+        },
+        capabilities: [
+          Capability.Play,
+          Capability.Pause,
+          Capability.SkipToNext,
+          Capability.SkipToPrevious,
+          Capability.SeekTo,
+          Capability.Stop,
+        ],
+        notificationCapabilities: [
+          Capability.Play,
+          Capability.Pause,
+          Capability.SkipToNext,
+          Capability.SkipToPrevious,
+          Capability.SeekTo,
+        ],
+        compactCapabilities: [Capability.SkipToPrevious, Capability.Play, Capability.Pause, Capability.SkipToNext],
+        progressUpdateEventInterval: 1,
+      });
 
-    if (repeatMode === "all" && queue.length > 0) {
-      await loadTrackAtIndex(0, true);
-      return;
-    }
-
-    playbackState = "paused";
-    playbackProgress = {
-      ...playbackProgress,
-      position: playbackProgress.duration,
-    };
-  } catch (e) {
-    console.error("Error in handleDidFinish:", e);
-  } finally {
-    isHandlingFinish = false;
+      // Restore the native repeat mode in case the service outlived the UI.
+      const nativeRepeat = await TrackPlayer.getRepeatMode().catch(() => TPRepeatMode.Off);
+      repeatMode = nativeRepeat === TPRepeatMode.Track ? 'one' : nativeRepeat === TPRepeatMode.Queue ? 'all' : 'off';
+      notify();
+    })();
   }
+  return setupPromise;
 }
 
-function applyPlaybackStatus(status: AVPlaybackStatus) {
-  if (!status.isLoaded) {
-    playbackState = "none";
-    playbackProgress = { duration: 0, position: 0 };
-    return;
-  }
+// ─── Queue control ────────────────────────────────────────────────────────────
 
-  playbackProgress = {
-    duration: (status.durationMillis ?? 0) / 1000,
-    position: status.positionMillis / 1000,
-  };
-
-  if (status.isBuffering) {
-    playbackState = "buffering";
-  } else {
-    playbackState = status.shouldPlay ? "playing" : "paused";
-    void syncKeepAwake(status.shouldPlay);
-  }
-
-  if (status.didJustFinish) {
-    void handleDidFinish();
-  }
-}
-
-function onPlaybackStatusUpdate(status: AVPlaybackStatus) {
-  applyPlaybackStatus(status);
-}
-
-export async function setupPlayer(): Promise<void> {
-  if (isPlayerSetup) {
-    return;
-  }
-
-  await Audio.setAudioModeAsync({
-    allowsRecordingIOS: false,
-    interruptionModeAndroid: InterruptionModeAndroid.DoNotMix,
-    interruptionModeIOS: InterruptionModeIOS.MixWithOthers,
-    playsInSilentModeIOS: true,
-    shouldDuckAndroid: true,
-    staysActiveInBackground: true,
-  });
-
-  isPlayerSetup = true;
-}
-
-export async function loadQueueAndPlay(
-  songs: Song[],
-  startIndex: number,
-): Promise<void> {
-  if (songs.length === 0) {
-    return;
-  }
-
+export async function loadQueueAndPlay(songs: Song[], startIndex: number): Promise<void> {
+  if (songs.length === 0) return;
   await setupPlayer();
 
-  originalQueue = [...songs];
+  const safeIndex = Math.max(0, Math.min(startIndex, songs.length - 1));
+  originalOrder = [...songs];
+
+  let ordered = songs;
+  let start = safeIndex;
   if (isShuffleEnabled) {
-    const shuffled = [...songs].sort(() => Math.random() - 0.5);
-    // Find the starting song in the shuffled array to maintain continuity
-    const startSong = songs[startIndex];
-    const shuffledIndex = shuffled.findIndex((s) => s.id === startSong.id);
-    queue = shuffled;
-    await loadTrackAtIndex(shuffledIndex >= 0 ? shuffledIndex : 0, true);
-  } else {
-    // Keep a decoupled queue copy so queue mutations (play next/add queue)
-    // never mutate arrays used directly by screen lists.
-    queue = [...songs];
-    const safeIndex = Math.max(0, Math.min(startIndex, songs.length - 1));
-    await loadTrackAtIndex(safeIndex, true);
+    const startSong = songs[safeIndex];
+    ordered = [startSong, ...shuffleArray(songs.filter((_, i) => i !== safeIndex))];
+    start = 0;
   }
+
+  await TrackPlayer.reset();
+  await TrackPlayer.add(ordered.map(songToTrack));
+  await TrackPlayer.skip(start);
+  await TrackPlayer.play();
+  notify();
 }
 
 export async function togglePlayPause(): Promise<void> {
-  if (!currentSound) {
-    // If we have a queue and index but no sound instance, try to load it
-    if (currentIndex >= 0 && currentIndex < queue.length) {
-      await loadTrackAtIndex(currentIndex, true);
-    }
+  await setupPlayer();
+  const { state } = await TrackPlayer.getPlaybackState();
+
+  if (state === State.Playing || state === State.Buffering || state === State.Loading) {
+    await TrackPlayer.pause();
     return;
   }
 
-  const status = await currentSound.getStatusAsync();
-  if (!status.isLoaded) {
-    // Try to reload if it's in a bad state
-    await loadTrackAtIndex(currentIndex, true);
-    return;
+  if (state === State.Ended) {
+    // Queue finished (repeat off) – restart the current song.
+    await TrackPlayer.seekTo(0);
   }
-
-  if (status.isPlaying) {
-    await currentSound.pauseAsync();
-    return;
-  }
-
-  await currentSound.playAsync();
+  await TrackPlayer.play();
 }
 
 export async function skipToNext(): Promise<void> {
-  if (queue.length === 0) {
+  const [queue, index] = await Promise.all([TrackPlayer.getQueue(), TrackPlayer.getActiveTrackIndex()]);
+  if (index === undefined || queue.length === 0) return;
+
+  if (index + 1 < queue.length) {
+    await TrackPlayer.skipToNext();
+  } else if (repeatMode === 'all') {
+    await TrackPlayer.skip(0);
+  } else {
     return;
   }
-
-  const nextIndex = currentIndex + 1;
-  if (nextIndex < queue.length) {
-    await loadTrackAtIndex(nextIndex, true);
-  } else if (repeatMode === "all") {
-    await loadTrackAtIndex(0, true);
-  }
+  await TrackPlayer.play();
 }
 
 export async function skipToPrevious(): Promise<void> {
-  if (queue.length === 0 || !currentSound) {
+  const [queue, index, position] = await Promise.all([
+    TrackPlayer.getQueue(),
+    TrackPlayer.getActiveTrackIndex(),
+    TrackPlayer.getPosition(),
+  ]);
+  if (index === undefined || queue.length === 0) return;
+
+  // More than 3 seconds in → restart the current song.
+  if (position > 3) {
+    await TrackPlayer.seekTo(0);
     return;
   }
 
-  // If we've played more than 3 seconds, just restart the current song
-  if (playbackProgress.position > 3) {
-    await currentSound.setPositionAsync(0);
+  if (index > 0) {
+    await TrackPlayer.skipToPrevious();
+  } else if (repeatMode === 'all') {
+    await TrackPlayer.skip(queue.length - 1);
+  } else {
+    await TrackPlayer.seekTo(0);
     return;
   }
-
-  const previousIndex = currentIndex - 1;
-  if (previousIndex >= 0) {
-    await loadTrackAtIndex(previousIndex, true);
-  } else if (repeatMode === "all") {
-    await loadTrackAtIndex(queue.length - 1, true);
-  }
+  await TrackPlayer.play();
 }
 
-export function toggleRepeatMode(): RepeatMode {
-  const modes: RepeatMode[] = ["off", "all", "one"];
-  const nextIndex = (modes.indexOf(repeatMode) + 1) % modes.length;
-  repeatMode = modes[nextIndex];
+export async function seekTo(position: number): Promise<void> {
+  await TrackPlayer.seekTo(Math.max(0, position));
+}
+
+export async function playAtQueueIndex(index: number): Promise<void> {
+  const queue = await TrackPlayer.getQueue();
+  if (index < 0 || index >= queue.length) return;
+  await TrackPlayer.skip(index);
+  await TrackPlayer.play();
+}
+
+function insertIntoOriginalOrderAfterCurrent(song: Song, currentId: string | undefined) {
+  const pos = currentId ? originalOrder.findIndex((s) => s.id === currentId) : -1;
+  originalOrder.splice(pos + 1, 0, song);
+}
+
+export async function playNow(song: Song): Promise<void> {
+  await setupPlayer();
+  const index = await TrackPlayer.getActiveTrackIndex();
+  if (index === undefined) {
+    await loadQueueAndPlay([song], 0);
+    return;
+  }
+
+  const active = await TrackPlayer.getActiveTrack();
+  insertIntoOriginalOrderAfterCurrent(song, active?.id);
+  await TrackPlayer.add(songToTrack(song), index + 1);
+  await TrackPlayer.skip(index + 1);
+  await TrackPlayer.play();
+  notify();
+}
+
+export async function playNext(song: Song): Promise<void> {
+  await setupPlayer();
+  const index = await TrackPlayer.getActiveTrackIndex();
+  if (index === undefined) {
+    await loadQueueAndPlay([song], 0);
+    return;
+  }
+
+  const active = await TrackPlayer.getActiveTrack();
+  insertIntoOriginalOrderAfterCurrent(song, active?.id);
+  await TrackPlayer.add(songToTrack(song), index + 1);
+  notify();
+}
+
+export async function addToQueue(song: Song): Promise<void> {
+  await setupPlayer();
+  const index = await TrackPlayer.getActiveTrackIndex();
+  if (index === undefined) {
+    await loadQueueAndPlay([song], 0);
+    return;
+  }
+
+  originalOrder.push(song);
+  await TrackPlayer.add(songToTrack(song));
+  notify();
+}
+
+// ─── Repeat / shuffle ─────────────────────────────────────────────────────────
+
+export async function toggleRepeatMode(): Promise<RepeatMode> {
+  const modes: RepeatMode[] = ['off', 'all', 'one'];
+  repeatMode = modes[(modes.indexOf(repeatMode) + 1) % modes.length];
+
+  const nativeMode =
+    repeatMode === 'one' ? TPRepeatMode.Track : repeatMode === 'all' ? TPRepeatMode.Queue : TPRepeatMode.Off;
+  await TrackPlayer.setRepeatMode(nativeMode).catch(() => {});
+
+  notify();
   return repeatMode;
 }
 
@@ -327,23 +299,35 @@ export function getRepeatMode(): RepeatMode {
 
 export async function toggleShuffle(): Promise<boolean> {
   isShuffleEnabled = !isShuffleEnabled;
+  notify();
 
-  if (queue.length === 0) return isShuffleEnabled;
+  const [queue, index] = await Promise.all([
+    TrackPlayer.getQueue().catch(() => [] as Track[]),
+    TrackPlayer.getActiveTrackIndex().catch(() => undefined),
+  ]);
+  if (index === undefined || queue.length === 0) return isShuffleEnabled;
 
-  if (isShuffleEnabled) {
-    // Shuffle the queue but keep current song at current position (or move it to start)
-    const currentSong = queue[currentIndex];
-    const otherSongs = originalQueue.filter((s) => s.id !== currentSong.id);
-    const shuffled = otherSongs.sort(() => Math.random() - 0.5);
-    queue = [currentSong, ...shuffled];
-    currentIndex = 0;
-  } else {
-    // Restore original order
-    const currentSong = queue[currentIndex];
-    queue = [...originalQueue];
-    currentIndex = queue.findIndex((s) => s.id === currentSong.id);
+  const current = queue[index];
+
+  // Keep only the current track in the native queue, then rebuild around it.
+  await TrackPlayer.removeUpcomingTracks();
+  if (index > 0) {
+    await TrackPlayer.remove(Array.from({ length: index }, (_, i) => i));
   }
 
+  if (isShuffleEnabled) {
+    const others = queue.filter((_, i) => i !== index);
+    await TrackPlayer.add(shuffleArray(others));
+  } else {
+    const base = originalOrder.length > 0 ? originalOrder.map(songToTrack) : queue;
+    const pos = base.findIndex((t) => t.id === current.id);
+    const before = pos >= 0 ? base.slice(0, pos) : [];
+    const after = pos >= 0 ? base.slice(pos + 1) : base.filter((t) => t.id !== current.id);
+    if (before.length > 0) await TrackPlayer.add(before, 0);
+    if (after.length > 0) await TrackPlayer.add(after);
+  }
+
+  notify();
   return isShuffleEnabled;
 }
 
@@ -351,62 +335,22 @@ export function getShuffleMode(): boolean {
   return isShuffleEnabled;
 }
 
-export async function seekTo(position: number): Promise<void> {
-  if (!currentSound) {
-    return;
+// ─── Snapshots ────────────────────────────────────────────────────────────────
+
+export async function getCurrentSongId(): Promise<string | null> {
+  try {
+    const track = await TrackPlayer.getActiveTrack();
+    return track?.id ? String(track.id) : null;
+  } catch {
+    return null;
   }
-
-  await currentSound.setPositionAsync(Math.max(0, Math.floor(position * 1000)));
 }
 
-export async function getActiveTrackSnapshot(): Promise<ActiveTrackSnapshot | null> {
-  return activeTrack;
-}
-
-export async function getPlaybackProgressSnapshot(): Promise<PlaybackProgressSnapshot> {
-  return playbackProgress;
-}
-
-export async function getPlaybackStateSnapshot(): Promise<string> {
-  return playbackState;
-}
-
-export function arePlaybackModulesAvailable(): boolean {
-  return true;
-}
-
-export function getCurrentSongId(): string | null {
-  return currentSongId;
-}
-
-export async function getQueueSnapshot(): Promise<QueueSnapshot> {
-  return {
-    songs: [...queue],
-    currentIndex,
-  };
-}
-
-export async function playAtQueueIndex(index: number): Promise<void> {
-  if (index < 0 || index >= queue.length) return;
-  await loadTrackAtIndex(index, true);
-}
-
-export async function playNow(song: Song): Promise<void> {
-  await setupPlayer();
-  // Insert at current position + 1 and skip to it
-  const targetIndex = currentIndex + 1;
-  queue.splice(targetIndex, 0, song);
-  originalQueue.splice(targetIndex, 0, song);
-  await loadTrackAtIndex(targetIndex, true);
-}
-
-export function playNext(song: Song): void {
-  const targetIndex = currentIndex + 1;
-  queue.splice(targetIndex, 0, song);
-  originalQueue.splice(targetIndex, 0, song);
-}
-
-export function addToQueue(song: Song): void {
-  queue.push(song);
-  originalQueue.push(song);
+export async function getQueueSnapshot(): Promise<{ songs: Song[]; currentIndex: number }> {
+  try {
+    const [queue, index] = await Promise.all([TrackPlayer.getQueue(), TrackPlayer.getActiveTrackIndex()]);
+    return { songs: queue.map(trackToSong), currentIndex: index ?? -1 };
+  } catch {
+    return { songs: [], currentIndex: -1 };
+  }
 }

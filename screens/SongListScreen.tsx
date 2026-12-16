@@ -14,13 +14,12 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { AppButton } from '@/components/AppButton';
-import { MiniPlayer } from '@/components/MiniPlayer';
 import { SongListItem } from '@/components/SongListItem';
 import { SongOptionsMenu } from '@/components/SongOptionsMenu';
 import { StatusCard } from '@/components/StatusCard';
 import { useLibrary } from '@/hooks/useLibrary';
 import { getLocalSongs, isMusicLibraryModuleAvailable, subscribeToLibraryUpdates } from '@/services/musicLibraryService';
-import { arePlaybackModulesAvailable, getCurrentSongId, loadQueueAndPlay, setupPlayer } from '@/services/playerService';
+import { arePlaybackModulesAvailable, getCurrentSongId, loadQueueAndPlay } from '@/services/playerService';
 import { getSystemAlbums, loadLibraryStore, toggleLike } from '@/services/libraryStore';
 import {
   AudioPermissionState,
@@ -36,6 +35,7 @@ export function SongListScreen() {
   const [searchQuery, setSearchQuery] = useState('');
   const [sortAscending, setSortAscending] = useState(true);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSearchVisible, setIsSearchVisible] = useState(false);
   const [activeTab, setActiveTab] = useState<'all' | 'liked' | string>('all');
   const [permissionState, setPermissionState] = useState<AudioPermissionState>('denied');
@@ -49,22 +49,32 @@ export function SongListScreen() {
     () => [...library.albums, ...systemAlbums.filter((album) => album.id !== 'sys_all_songs')],
     [library.albums, systemAlbums],
   );
+  const likedIds = useMemo(() => new Set(library.likedSongIds), [library.likedSongIds]);
+
+  // If the selected album chip disappears (e.g. the album was deleted), fall back to "All Songs".
+  useEffect(() => {
+    if (activeTab !== 'all' && activeTab !== 'liked' && !allTabAlbums.some((a) => a.id === activeTab)) {
+      setActiveTab('all');
+    }
+  }, [activeTab, allTabAlbums]);
 
   const visibleSongs = useMemo(() => {
     let filtered = songs;
 
     // Filter by Tab
     if (activeTab === 'liked') {
-      filtered = filtered.filter((s) => library.likedSongIds.includes(s.id));
+      filtered = filtered.filter((s) => likedIds.has(s.id));
     } else if (activeTab !== 'all') {
       const album = allTabAlbums.find((a) => a.id === activeTab);
       if (album) {
-        filtered = filtered.filter((s) => album.songIds.includes(s.id));
+        const albumIds = new Set(album.songIds);
+        filtered = filtered.filter((s) => albumIds.has(s.id));
       }
     }
 
     const normalizedQuery = searchQuery.trim().toLowerCase();
-    if (normalizedQuery) {
+    const isSearching = normalizedQuery.length > 0;
+    if (isSearching) {
       const searchTerms = normalizedQuery.split(/\s+/);
       
       const scoredFiltered = filtered
@@ -105,7 +115,8 @@ export function SongListScreen() {
       filtered = scoredFiltered.map((item) => item.song);
     }
 
-    const result = sortAscending ? filtered : [...filtered].reverse();
+    // Search results stay in relevance order; the A–Z / Z–A toggle applies to browsing.
+    const result = sortAscending || isSearching ? filtered : [...filtered].reverse();
     
     // Final fail-safe: ensure absolute uniqueness of IDs for FlatList keys
     const seenIds = new Set<string>();
@@ -114,10 +125,12 @@ export function SongListScreen() {
       seenIds.add(song.id);
       return true;
     });
-  }, [searchQuery, songs, sortAscending, activeTab, library, allTabAlbums]);
+  }, [searchQuery, songs, sortAscending, activeTab, likedIds, allTabAlbums]);
 
-  const loadLibrary = useCallback(async (forceRefresh = false) => {
-    setIsLoading(true);
+  const loadLibrary = useCallback(async (forceRefresh = false, isPullToRefresh = false) => {
+    // Pull-to-refresh keeps the list on screen; only the first load shows the full-screen spinner.
+    if (isPullToRefresh) setIsRefreshing(true);
+    else setIsLoading(true);
     setErrorMessage(null);
 
     try {
@@ -135,19 +148,19 @@ export function SongListScreen() {
         return;
       }
 
-      await setupPlayer();
       await loadLibraryStore(); // load liked + albums from disk
       const discoveredSongs = await getLocalSongs(forceRefresh);
       setSongs(discoveredSongs);
-    } catch (error) {
+    } catch {
       setErrorMessage('Unable to load local songs right now. Please try again.');
     } finally {
       setIsLoading(false);
+      setIsRefreshing(false);
     }
   }, [hasNativeModuleSupport]);
 
   const onRefresh = useCallback(async () => {
-    await loadLibrary(true);
+    await loadLibrary(true, true);
   }, [loadLibrary]);
 
   useEffect(() => {
@@ -164,7 +177,7 @@ export function SongListScreen() {
         const tappedSong = visibleSongs[songIndex];
         if (!tappedSong) return;
 
-        if (getCurrentSongId() === tappedSong.id) {
+        if ((await getCurrentSongId()) === tappedSong.id) {
           router.push('/now-playing');
           return;
         }
@@ -207,7 +220,7 @@ export function SongListScreen() {
           {isUnavailable ? null : (
             <AppButton
               title={isBlocked ? 'Open Settings' : 'Grant Permission'}
-              onPress={isBlocked ? openPermissionSettings : loadLibrary}
+              onPress={isBlocked ? () => void openPermissionSettings() : () => void loadLibrary()}
             />
           )}
         </View>
@@ -221,7 +234,7 @@ export function SongListScreen() {
             title="No Local Songs Found"
             description="No supported audio files were detected in Music or Download folders."
           />
-          <AppButton title="Scan Again" onPress={loadLibrary} />
+          <AppButton title="Scan Again" onPress={() => void loadLibrary(true)} />
         </View>
       );
     }
@@ -233,19 +246,19 @@ export function SongListScreen() {
         renderItem={({ item, index }) => (
           <SongListItem
             song={item}
-            onPress={() => handlePlaySong(index)}
+            onPress={() => void handlePlaySong(index)}
             onLongPress={() => {
               setSelectedSong(item);
               setIsMenuVisible(true);
             }}
-            isLiked={library.likedSongIds.includes(item.id)}
+            isLiked={likedIds.has(item.id)}
             onLikePress={() => void toggleLike(item.id)}
           />
         )}
         contentContainerStyle={styles.listContent}
         showsVerticalScrollIndicator={false}
         onRefresh={onRefresh}
-        refreshing={isLoading}
+        refreshing={isRefreshing}
         ListEmptyComponent={
           <StatusCard
             title="No Results"
@@ -333,9 +346,6 @@ export function SongListScreen() {
       {errorMessage ? <Text style={styles.errorText}>{errorMessage}</Text> : null}
 
       <View style={styles.body}>{renderBody()}</View>
-
-      {/* Mini player strip at the bottom */}
-      <MiniPlayer />
 
       <SongOptionsMenu
         visible={isMenuVisible}
@@ -434,25 +444,6 @@ const styles = StyleSheet.create({
     color: COLORS.secondaryText,
     fontSize: 14,
     marginTop: 2,
-  },
-  controlsRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    marginTop: 14,
-  },
-  searchInput: {
-    borderColor: COLORS.secondaryText,
-    borderRadius: 12,
-    borderWidth: 1,
-    color: COLORS.primaryText,
-    flex: 1,
-    fontSize: 16,
-    marginRight: 10,
-    minHeight: 48,
-    paddingHorizontal: 12,
-  },
-  sortButton: {
-    minWidth: 84,
   },
   errorText: {
     color: COLORS.secondaryText,

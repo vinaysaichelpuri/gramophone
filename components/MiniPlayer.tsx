@@ -1,81 +1,46 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { usePathname, useRouter } from 'expo-router';
 import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useActiveTrack, useIsPlaying, useProgress } from 'react-native-track-player';
 
-import {
-  arePlaybackModulesAvailable,
-  getActiveTrackSnapshot,
-  getPlaybackProgressSnapshot,
-  getPlaybackStateSnapshot,
-  skipToNext,
-  togglePlayPause,
-  ActiveTrackSnapshot,
-} from '@/services/playerService';
+import { useArtwork } from '@/hooks/usePlayer';
+import { skipToNext, togglePlayPause } from '@/services/playerService';
 import { COLORS } from '@/utils/colors';
 
 const fallbackArtwork = require('../assets/images/now-playing-cover.png');
 
+/**
+ * Rendered once in the root layout (not per screen), so there is a single
+ * progress listener and the bar spans the full screen width.
+ */
 export function MiniPlayer() {
   const router = useRouter();
-  const [activeTrack, setActiveTrack] = useState<ActiveTrackSnapshot | null>(null);
-  const [playbackState, setPlaybackState] = useState('none');
-  const [progressPosition, setProgressPosition] = useState(0);
-  const [progressDuration, setProgressDuration] = useState(0);
-  const isPlaybackAvailable = arePlaybackModulesAvailable();
+  const pathname = usePathname();
   const insets = useSafeAreaInsets();
+  const activeTrack = useActiveTrack();
+  const { playing } = useIsPlaying();
+  const { position, duration } = useProgress(1000);
+  const artwork = useArtwork(
+    activeTrack?.id ? String(activeTrack.id) : undefined,
+    activeTrack?.path ? String(activeTrack.path) : undefined,
+  );
 
-  const refresh = useCallback(async () => {
-    if (!isPlaybackAvailable) return;
-    const [track, state, progress] = await Promise.all([
-      getActiveTrackSnapshot(),
-      getPlaybackStateSnapshot(),
-      getPlaybackProgressSnapshot(),
-    ]);
-    setActiveTrack(track);
-    setPlaybackState(state);
-    setProgressPosition(progress.position);
-    setProgressDuration(progress.duration);
-  }, [isPlaybackAvailable]);
+  if (!activeTrack || pathname === '/now-playing') return null;
 
-  useEffect(() => {
-    if (!isPlaybackAvailable) return;
-    void refresh();
-    const id = setInterval(() => void refresh(), 400);
-    return () => clearInterval(id);
-  }, [isPlaybackAvailable, refresh]);
-
-  const isPlaying =
-    playbackState === 'playing' || playbackState === 'buffering' || playbackState === 'loading';
-
-  const duration = useMemo(() => {
-    if (progressDuration > 0) return progressDuration;
-    if (typeof activeTrack?.duration === 'number' && activeTrack.duration > 0)
-      return activeTrack.duration;
-    return 1;
-  }, [progressDuration, activeTrack?.duration]);
-
-  const progressPercent = Math.min(100, (progressPosition / duration) * 100);
-  const showArtwork = typeof activeTrack?.artwork === 'string' && activeTrack.artwork.length > 0;
-
-  if (!activeTrack) return null;
+  const progressPercent = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
 
   return (
     <Pressable
       style={[styles.container, { paddingBottom: Math.max(insets.bottom, 8) }]}
       onPress={() => router.push('/now-playing')}
     >
-      {/* progress rail at top */}
       <View style={styles.progressRail}>
         <View style={[styles.progressFill, { width: `${progressPercent}%` }]} />
       </View>
 
       <View style={styles.inner}>
-        <Image
-          source={showArtwork ? { uri: activeTrack.artwork } : fallbackArtwork}
-          style={styles.artwork}
-        />
+        <Image source={artwork ? { uri: artwork } : fallbackArtwork} style={styles.artwork} />
 
         <View style={styles.info}>
           <Text style={styles.title} numberOfLines={1}>
@@ -86,7 +51,6 @@ export function MiniPlayer() {
           </Text>
         </View>
 
-        {/* Play / Pause */}
         <Pressable
           hitSlop={12}
           onPress={(e) => {
@@ -95,14 +59,9 @@ export function MiniPlayer() {
           }}
           style={styles.btn}
         >
-          <Ionicons
-            name={isPlaying ? 'pause-circle' : 'play-circle'}
-            size={38}
-            color={COLORS.primaryText}
-          />
+          <Ionicons name={playing ? 'pause-circle' : 'play-circle'} size={38} color={COLORS.primaryText} />
         </Pressable>
 
-        {/* Skip next */}
         <Pressable
           hitSlop={12}
           onPress={(e) => {
