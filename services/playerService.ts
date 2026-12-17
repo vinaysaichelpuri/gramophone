@@ -165,6 +165,19 @@ export async function loadQueueAndPlay(songs: Song[], startIndex: number): Promi
   notify();
 }
 
+/**
+ * Play, restarting the current song if the queue already finished.
+ * Used by the in-app button and by notification / lock-screen / headset "play".
+ */
+export async function resumePlayback(): Promise<void> {
+  const { state } = await TrackPlayer.getPlaybackState();
+  if (state === State.Ended || state === State.Stopped) {
+    // Queue finished (repeat off) – plain play() would do nothing here.
+    await TrackPlayer.seekTo(0);
+  }
+  await TrackPlayer.play();
+}
+
 export async function togglePlayPause(): Promise<void> {
   await setupPlayer();
   const { state } = await TrackPlayer.getPlaybackState();
@@ -174,11 +187,7 @@ export async function togglePlayPause(): Promise<void> {
     return;
   }
 
-  if (state === State.Ended) {
-    // Queue finished (repeat off) – restart the current song.
-    await TrackPlayer.seekTo(0);
-  }
-  await TrackPlayer.play();
+  await resumePlayback();
 }
 
 export async function skipToNext(): Promise<void> {

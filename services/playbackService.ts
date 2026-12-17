@@ -7,11 +7,11 @@
 import TrackPlayer, { Event } from 'react-native-track-player';
 
 import { getArtworkUri } from '@/services/artworkService';
-import { skipToNext, skipToPrevious } from '@/services/playerService';
+import { resumePlayback, skipToNext, skipToPrevious } from '@/services/playerService';
 
 export async function PlaybackService() {
   TrackPlayer.addEventListener(Event.RemotePlay, () => {
-    void TrackPlayer.play();
+    void resumePlayback();
   });
 
   TrackPlayer.addEventListener(Event.RemotePause, () => {
