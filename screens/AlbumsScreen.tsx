@@ -15,7 +15,6 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { MiniPlayer } from '@/components/MiniPlayer';
 import { useLibrary } from '@/hooks/useLibrary';
 import { getLocalSongs, subscribeToLibraryUpdates } from '@/services/musicLibraryService';
 import { Album, createAlbum, deleteAlbum, loadLibraryStore, renameAlbum, getSystemAlbums } from '@/services/libraryStore';
@@ -32,8 +31,9 @@ export function AlbumsScreen() {
 
   useEffect(() => {
     void loadLibraryStore();
-    getLocalSongs(true).then(setAllSongs).catch(() => {});
-    
+    // Use the cached scan; the home screen's pull-to-refresh rescans storage.
+    getLocalSongs().then(setAllSongs).catch(() => {});
+
     const unsub = subscribeToLibraryUpdates((songs) => {
       setAllSongs(songs);
     });
@@ -43,9 +43,20 @@ export function AlbumsScreen() {
   const systemAlbums = useMemo(() => getSystemAlbums(allSongs), [allSongs]);
   const combinedAlbums = useMemo(() => [...library.albums, ...systemAlbums], [library.albums, systemAlbums]);
 
+  const trimmedName = newAlbumName.trim();
+  const isDuplicateName = useMemo(
+    () =>
+      trimmedName.length > 0 &&
+      library.albums.some(
+        (album) => album.id !== editingAlbumId && album.name.toLowerCase() === trimmedName.toLowerCase(),
+      ),
+    [library.albums, editingAlbumId, trimmedName],
+  );
+  const canSave = trimmedName.length > 0 && !isDuplicateName;
+
   const handleSaveAlbum = useCallback(async () => {
     const name = newAlbumName.trim();
-    if (!name) return;
+    if (!name || isDuplicateName) return;
 
     if (editingAlbumId) {
       await renameAlbum(editingAlbumId, name);
@@ -56,7 +67,7 @@ export function AlbumsScreen() {
     setNewAlbumName('');
     setEditingAlbumId(null);
     setShowCreateModal(false);
-  }, [newAlbumName, editingAlbumId]);
+  }, [newAlbumName, editingAlbumId, isDuplicateName]);
 
   const openRenameModal = useCallback((album: Album) => {
     if (album.isSystem) return;
@@ -161,8 +172,6 @@ export function AlbumsScreen() {
         />
       )}
 
-      <MiniPlayer />
-
       <Modal
         animationType="slide"
         transparent
@@ -197,6 +206,9 @@ export function AlbumsScreen() {
                 onSubmitEditing={() => void handleSaveAlbum()}
                 returnKeyType="done"
               />
+              {isDuplicateName ? (
+                <Text style={styles.modalError}>An album with this name already exists.</Text>
+              ) : null}
               <View style={styles.modalActions}>
                 <Pressable
                   style={styles.modalCancel}
@@ -209,9 +221,9 @@ export function AlbumsScreen() {
                   <Text style={styles.modalCancelText}>Cancel</Text>
                 </Pressable>
                 <Pressable
-                  style={[styles.modalCreate, !newAlbumName.trim() && styles.modalCreateDisabled]}
+                  style={[styles.modalCreate, !canSave && styles.modalCreateDisabled]}
                   onPress={() => void handleSaveAlbum()}
-                  disabled={!newAlbumName.trim()}
+                  disabled={!canSave}
                 >
                   <Text style={styles.modalCreateText}>{editingAlbumId ? 'Save' : 'Create'}</Text>
                 </Pressable>
@@ -326,7 +338,7 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   systemBadge: {
-    backgroundColor: 'rgba(255,255,255,0.1)',
+    backgroundColor: '#EAE8E3',
     borderRadius: 6,
     paddingHorizontal: 6,
     paddingVertical: 2,
@@ -368,6 +380,11 @@ const styles = StyleSheet.create({
     fontSize: 16,
     minHeight: 48,
     paddingHorizontal: 14,
+  },
+  modalError: {
+    color: COLORS.accent,
+    fontSize: 13,
+    marginTop: 8,
   },
   modalActions: {
     flexDirection: 'row',

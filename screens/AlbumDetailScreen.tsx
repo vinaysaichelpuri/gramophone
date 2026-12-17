@@ -15,13 +15,12 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { MiniPlayer } from '@/components/MiniPlayer';
 import { SongListItem } from '@/components/SongListItem';
 import { SongOptionsMenu } from '@/components/SongOptionsMenu';
 import { StatusCard } from '@/components/StatusCard';
 import { useLibrary } from '@/hooks/useLibrary';
 import { getLocalSongs, subscribeToLibraryUpdates } from '@/services/musicLibraryService';
-import { addSongToAlbum, getAlbumSongs, getSystemAlbums, removeSongFromAlbum } from '@/services/libraryStore';
+import { addSongToAlbum, getSystemAlbums, removeSongFromAlbum } from '@/services/libraryStore';
 import { arePlaybackModulesAvailable, getCurrentSongId, loadQueueAndPlay } from '@/services/playerService';
 import { Song } from '@/types/song';
 import { COLORS } from '@/utils/colors';
@@ -63,12 +62,17 @@ export function AlbumDetailScreen() {
     () => library.albums.find((a) => a.id === albumId) || systemAlbums.find((a) => a.id === albumId),
     [library.albums, systemAlbums, albumId],
   );
-  const albumSongs = album ? getAlbumSongs(albumId!, allSongs) : [];
+  const albumSongs = useMemo(() => {
+    if (!album) return [];
+    const songsById = new Map(allSongs.map((song) => [song.id, song]));
+    return album.songIds.map((id) => songsById.get(id)).filter((song): song is Song => !!song);
+  }, [album, allSongs]);
 
   // Songs not yet in this album
   const availableSongs = useMemo(() => {
     if (album?.isSystem) return [];
-    let list = allSongs.filter((s) => !album?.songIds.includes(s.id));
+    const inAlbum = new Set(album?.songIds ?? []);
+    let list = allSongs.filter((s) => !inAlbum.has(s.id));
     const query = searchQuery.trim().toLowerCase();
     if (query) {
       list = list.filter(
@@ -85,7 +89,7 @@ export function AlbumDetailScreen() {
         const tappedSong = albumSongs[index];
         if (!tappedSong) return;
 
-        if (getCurrentSongId() === tappedSong.id) {
+        if ((await getCurrentSongId()) === tappedSong.id) {
           router.push('/now-playing');
           return;
         }
@@ -189,8 +193,6 @@ export function AlbumDetailScreen() {
         />
       )}
 
-      <MiniPlayer />
-
       <SongOptionsMenu
         visible={isMenuVisible}
         song={selectedSong}
@@ -215,7 +217,7 @@ export function AlbumDetailScreen() {
             <View style={styles.modalOverlay}>
               <View style={styles.modalSheet}>
                 <View style={styles.modalHeader}>
-                  <Text style={styles.modalTitle}>Add Songs to "{album.name}"</Text>
+                  <Text style={styles.modalTitle}>Add Songs to “{album.name}”</Text>
                   <Pressable onPress={() => {
                     setShowAddModal(false);
                     setSearchQuery('');
@@ -242,7 +244,9 @@ export function AlbumDetailScreen() {
 
                 {availableSongs.length === 0 ? (
                   <View style={styles.modalEmpty}>
-                    <Text style={styles.modalEmptyText}>All songs are already in this album.</Text>
+                    <Text style={styles.modalEmptyText}>
+                      {searchQuery.trim() ? 'No songs match your search.' : 'All songs are already in this album.'}
+                    </Text>
                   </View>
                 ) : (
                   <FlatList

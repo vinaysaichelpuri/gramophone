@@ -73,40 +73,63 @@ function getBestFolderGroupName(filePath: string): string | null {
 // ─── Persistence ──────────────────────────────────────────────────────────────
 
 const DATA_PATH = `${RNFS.DocumentDirectoryPath}/gramophone_library.json`;
+const TEMP_PATH = `${DATA_PATH}.tmp`;
 
 let store: LibraryData = { likedSongIds: [], albums: [] };
-let loaded = false;
+let loadPromise: Promise<void> | null = null;
+let writeChain: Promise<void> = Promise.resolve();
 const listeners = new Set<() => void>();
 
 function notifyListeners() {
   listeners.forEach((fn) => fn());
 }
 
-async function persist() {
+/** Writes are queued (never interleaved) and atomic: write a temp file, then swap it in. */
+function persist(): Promise<void> {
+  const payload = JSON.stringify(store);
+  writeChain = writeChain
+    .then(async () => {
+      await RNFS.writeFile(TEMP_PATH, payload, 'utf8');
+      if (await RNFS.exists(DATA_PATH)) {
+        await RNFS.unlink(DATA_PATH);
+      }
+      await RNFS.moveFile(TEMP_PATH, DATA_PATH);
+    })
+    .catch((error) => {
+      console.warn('Failed to save library data', error);
+    });
+  return writeChain;
+}
+
+async function readStoreFromDisk(): Promise<void> {
+  // Recover from a crash between unlink and move.
+  const hasMain = await RNFS.exists(DATA_PATH);
+  if (!hasMain && (await RNFS.exists(TEMP_PATH))) {
+    await RNFS.moveFile(TEMP_PATH, DATA_PATH);
+  }
+  if (!(await RNFS.exists(DATA_PATH))) return;
+
+  const raw = await RNFS.readFile(DATA_PATH, 'utf8');
   try {
-    await RNFS.writeFile(DATA_PATH, JSON.stringify(store), 'utf8');
+    const parsed = JSON.parse(raw) as LibraryData;
+    store = {
+      likedSongIds: Array.isArray(parsed.likedSongIds) ? parsed.likedSongIds : [],
+      albums: Array.isArray(parsed.albums) ? parsed.albums : [],
+    };
+    notifyListeners();
   } catch {
-    // ignore write errors gracefully
+    // Keep the unreadable file instead of silently overwriting the user's data.
+    await RNFS.moveFile(DATA_PATH, `${DATA_PATH}.corrupt-${Date.now()}`).catch(() => {});
   }
 }
 
-export async function loadLibraryStore(): Promise<void> {
-  if (loaded) return;
-  loaded = true;
-  try {
-    const exists = await RNFS.exists(DATA_PATH);
-    if (exists) {
-      const raw = await RNFS.readFile(DATA_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as LibraryData;
-      store = {
-        likedSongIds: Array.isArray(parsed.likedSongIds) ? parsed.likedSongIds : [],
-        albums: Array.isArray(parsed.albums) ? parsed.albums : [],
-      };
-      notifyListeners();
-    }
-  } catch {
-    // use empty defaults
+export function loadLibraryStore(): Promise<void> {
+  if (!loadPromise) {
+    loadPromise = readStoreFromDisk().catch(() => {
+      // use empty defaults
+    });
   }
+  return loadPromise;
 }
 
 // ─── Subscriptions ────────────────────────────────────────────────────────────
@@ -127,6 +150,7 @@ export function isLiked(songId: string): boolean {
 }
 
 export async function toggleLike(songId: string): Promise<void> {
+  await loadLibraryStore();
   if (store.likedSongIds.includes(songId)) {
     store = { ...store, likedSongIds: store.likedSongIds.filter((id) => id !== songId) };
   } else {
@@ -136,13 +160,10 @@ export async function toggleLike(songId: string): Promise<void> {
   await persist();
 }
 
-export function getLikedSongs(allSongs: Song[]): Song[] {
-  return allSongs.filter((s) => store.likedSongIds.includes(s.id));
-}
-
 // ─── Albums ───────────────────────────────────────────────────────────────────
 
 export async function createAlbum(name: string): Promise<Album> {
+  await loadLibraryStore();
   const album: Album = {
     id: `album_${Date.now()}_${Math.random().toString(36).slice(2)}`,
     name: name.trim(),
@@ -156,12 +177,14 @@ export async function createAlbum(name: string): Promise<Album> {
 }
 
 export async function deleteAlbum(albumId: string): Promise<void> {
+  await loadLibraryStore();
   store = { ...store, albums: store.albums.filter((a) => a.id !== albumId) };
   notifyListeners();
   await persist();
 }
 
 export async function renameAlbum(albumId: string, newName: string): Promise<void> {
+  await loadLibraryStore();
   store = {
     ...store,
     albums: store.albums.map((a) => (a.id === albumId ? { ...a, name: newName.trim() } : a)),
@@ -171,6 +194,7 @@ export async function renameAlbum(albumId: string, newName: string): Promise<voi
 }
 
 export async function addSongToAlbum(albumId: string, songId: string): Promise<void> {
+  await loadLibraryStore();
   store = {
     ...store,
     albums: store.albums.map((a) =>
@@ -184,6 +208,7 @@ export async function addSongToAlbum(albumId: string, songId: string): Promise<v
 }
 
 export async function removeSongFromAlbum(albumId: string, songId: string): Promise<void> {
+  await loadLibraryStore();
   store = {
     ...store,
     albums: store.albums.map((a) =>
@@ -215,7 +240,7 @@ export function getSystemAlbums(songs: Song[]): Album[] {
       if (!albumsMap.has(id)) {
         albumsMap.set(id, { id, name: albumName, songIds: [], createdAt: 0, isSystem: true, systemType: 'Movie / Album' });
       }
-      if (!albumsMap.get(id)!.songIds.includes(song.id)) albumsMap.get(id)!.songIds.push(song.id);
+      albumsMap.get(id)!.songIds.push(song.id);
     }
 
     const artistName = song.artist?.trim();
@@ -224,7 +249,7 @@ export function getSystemAlbums(songs: Song[]): Album[] {
       if (!albumsMap.has(id)) {
         albumsMap.set(id, { id, name: artistName, songIds: [], createdAt: 0, isSystem: true, systemType: 'Singer' });
       }
-      if (!albumsMap.get(id)!.songIds.includes(song.id)) albumsMap.get(id)!.songIds.push(song.id);
+      albumsMap.get(id)!.songIds.push(song.id);
     }
 
     // Fallback when metadata tags are missing: group songs by folder name.
@@ -235,17 +260,10 @@ export function getSystemAlbums(songs: Song[]): Album[] {
         if (!albumsMap.has(id)) {
           albumsMap.set(id, { id, name: folderName, songIds: [], createdAt: 0, isSystem: true, systemType: 'Movie / Folder' });
         }
-        if (!albumsMap.get(id)!.songIds.includes(song.id)) albumsMap.get(id)!.songIds.push(song.id);
+        albumsMap.get(id)!.songIds.push(song.id);
       }
     }
   });
 
   return Array.from(albumsMap.values());
-}
-
-export function getAlbumSongs(albumId: string, allSongs: Song[]): Song[] {
-  const systemAlbums = getSystemAlbums(allSongs);
-  const album = store.albums.find((a) => a.id === albumId) || systemAlbums.find((a) => a.id === albumId);
-  if (!album) return [];
-  return album.songIds.map((id) => allSongs.find((s) => s.id === id)).filter(Boolean) as Song[];
 }
